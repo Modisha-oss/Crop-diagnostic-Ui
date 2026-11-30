@@ -1,171 +1,199 @@
 import os
-import requests
-import streamlit as st
+import uuid
+from datetime import datetime, timezone
+from typing import Optional
 
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from supabase import Client, create_client
 
-def get_default_backend_url() -> str:
-    try:
-        if "API_BASE_URL" in st.secrets and st.secrets["API_BASE_URL"]:
-            return str(st.secrets["API_BASE_URL"]).strip().rstrip("/")
-    except Exception:
-        pass
-    return os.environ.get("API_BASE_URL", "http://localhost:8000").strip().rstrip("/")
+app = FastAPI(title="Crop Diagnostics API")
 
-
-API_BASE_URL = get_default_backend_url()
-
-st.set_page_config(
-    page_title="Crop Diagnostics App",
-    page_icon="🌱",
-    layout="centered",
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-st.title("🌱 Crop Diagnostics & Site Assistant")
-st.caption("Submit field observations and crop photos for instant AI agricultural guidance.")
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
+SUPABASE_KEY = (
+    os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    or os.environ.get("SUPABASE_KEY")
+    or ""
+).strip()
+SUPABASE_BUCKET = os.environ.get("SUPABASE_BUCKET", "crop-images").strip()
+REPORTS_TABLE = "farm_reports"
 
-# Sidebar configuration
-with st.sidebar:
-    st.header("Connection Settings")
-    backend_url = st.text_input("FastAPI Backend URL", value=API_BASE_URL).strip().rstrip("/")
-    reports_path = st.text_input("Reports Endpoint Path", value="/api/reports").strip()
-    if reports_path and not reports_path.startswith("/"):
-        reports_path = f"/{reports_path}"
 
-    if st.button("Check Backend (/docs)", use_container_width=True):
-        try:
-            health_res = requests.get(f"{backend_url}/docs", timeout=20)
-            if health_res.status_code == 200:
-                st.success("Backend is reachable!")
-            else:
-                st.warning(f"Backend responded with HTTP {health_res.status_code}")
-        except requests.exceptions.RequestException as exc:
-            st.error(f"Connection failed: {exc}")
+def get_supabase() -> Client:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY/SUPABASE_KEY in environment.")
+    return create_client(SUPABASE_URL, SUPABASE_KEY)
 
-    st.markdown("---")
-    st.markdown(
-        "**Tip:** On a phone, use **Take Photo** or **Browse Files** to attach a clear image of affected leaves, stems, or soil."
+
+def upload_crop_image(
+    sb: Client,
+    image_bytes: bytes,
+    filename: str,
+    content_type: Optional[str],
+) -> Optional[str]:
+    ext = os.path.splitext(filename or "")[1].lower() or ".jpg"
+    object_path = f"diagnostics/{datetime.now(timezone.utc).strftime('%Y/%m/%d')}/{uuid.uuid4().hex}{ext}"
+
+    sb.storage.from_(SUPABASE_BUCKET).upload(
+        path=object_path,
+        file=image_bytes,
+        file_options={"content-type": content_type or "image/jpeg", "upsert": "false"},
+    )
+    public_url = sb.storage.from_(SUPABASE_BUCKET).get_public_url(object_path)
+    if isinstance(public_url, str):
+        return public_url
+    if isinstance(public_url, dict):
+        return public_url.get("publicUrl") or public_url.get("public_url")
+    return getattr(public_url, "public_url", None)
+
+
+def run_ai_diagnosis(
+    site_name: str,
+    region_location: str,
+    date_planted: str,
+    soil_type: str,
+    seedling_crop_type: str,
+    weekly_observation: str,
+    image_bytes: Optional[bytes] = None,
+    image_mime: Optional[str] = None,
+) -> tuple[str, str]:
+    """
+    Connect your existing AI model / fallback chain here.
+    Returns (diagnostic_report, ai_engine).
+    """
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return (
+            f"### Diagnostic Summary (Fallback)\n"
+            f"- **Site:** {site_name} ({region_location})\n"
+            f"- **Crop:** {seedling_crop_type} | **Soil:** {soil_type} | **Planted:** {date_planted}\n"
+            f"- **Observation:** {weekly_observation}\n\n"
+            f"Configure `GEMINI_API_KEY` (or your preferred AI model) on Render for full model analysis.",
+            "fallback-no-api-key",
+        )
+
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    prompt = (
+        f"You are an agricultural agronomist diagnosing field issues.\n"
+        f"Site / Farm Name: {site_name}\n"
+        f"Region / Location: {region_location}\n"
+        f"Crop Type: {seedling_crop_type}\n"
+        f"Soil Type: {soil_type}\n"
+        f"Date Planted: {date_planted}\n"
+        f"Field Observation: {weekly_observation}\n\n"
+        f"Provide: 1) Likely causes (pests, disease, nutrient/water stress), "
+        f"2) Immediate field actions, and 3) Prevention steps."
     )
 
-tab1, tab2 = st.tabs(["📝 New Diagnosis", "📊 Past Reports"])
-
-# ============================================================
-# TAB 1: NEW DIAGNOSIS FORM
-# ============================================================
-with tab1:
-    with st.form("crop_diagnostic_form", clear_on_submit=False):
-        site_name = st.text_input("Site / Farm Name *", placeholder="e.g., Thohoyandou Plot B")
-        region_location = st.text_input("Region / Location *", placeholder="e.g., Thohoyandou, Limpopo")
-
-        col1, col2 = st.columns(2)
-        with col1:
-            seedling_crop_type = st.text_input("Seedling / Crop Type *", placeholder="e.g., Maize, Cabbage, Beetroot")
-        with col2:
-            soil_type = st.text_input("Soil Type", placeholder="e.g., Loamy, Clay, Sandy")
-
-        col3, col4 = st.columns(2)
-        with col3:
-            date_planted = st.text_input("Date Planted", placeholder="e.g., 2026-10-15")
-        with col4:
-            farmer_email = st.text_input("Email for Report Copy (Optional)", placeholder="farmer@example.com")
-
-        weekly_observation = st.text_area(
-            "Field Observation / Issue Reported *",
-            height=110,
-            placeholder="Describe leaf yellowing, pests, wilting, irrigation issues, etc.",
+    contents: list = [prompt]
+    if image_bytes:
+        contents.append(
+            types.Part.from_bytes(
+                data=image_bytes,
+                mime_type=image_mime or "image/jpeg",
+            )
         )
 
-        uploaded_image = st.file_uploader(
-            "Upload Crop / Site Photo (Optional)",
-            type=["jpg", "jpeg", "png", "webp"],
-        )
+    # Swap or chain models here according to your preferred model/fallback setup
+    model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+    response = client.models.generate_content(
+        model=model_name,
+        contents=contents,
+    )
+    report_text = (response.text or "").strip() or "No diagnostic text returned by model."
+    return report_text, model_name
 
-        submitted = st.form_submit_button("Run Diagnostic", type="primary", use_container_width=True)
 
-    if submitted:
-        if (
-            not site_name.strip()
-            or not region_location.strip()
-            or not seedling_crop_type.strip()
-            or not weekly_observation.strip()
-        ):
-            st.error("Please fill in all required fields marked with `*`.")
-        elif not backend_url:
-            st.error("Please set a valid FastAPI Backend URL in the sidebar or Streamlit Secrets.")
-        else:
-            form_data = {
-                "site_name": site_name.strip(),
-                "region_location": region_location.strip(),
-                "date_planted": date_planted.strip() or "Not specified",
-                "soil_type": soil_type.strip() or "Not specified",
-                "seedling_crop_type": seedling_crop_type.strip(),
-                "weekly_observation": weekly_observation.strip(),
-                "farmer_email": farmer_email.strip(),
-            }
+@app.get("/")
+def health_check():
+    return {"status": "ok", "service": "crop-diagnostics-api"}
 
-            files = {}
-            if uploaded_image is not None:
-                files["image"] = (
-                    uploaded_image.name,
-                    uploaded_image.getvalue(),
-                    uploaded_image.type or "image/jpeg",
+
+@app.post("/api/diagnose")
+async def diagnose_crop(
+    site_name: str = Form(...),
+    region_location: str = Form(...),
+    date_planted: str = Form("Not specified"),
+    soil_type: str = Form("Not specified"),
+    seedling_crop_type: str = Form(...),
+    weekly_observation: str = Form(...),
+    farmer_email: str = Form(""),
+    image: Optional[UploadFile] = File(None),
+):
+    try:
+        sb = get_supabase()
+
+        image_bytes: Optional[bytes] = None
+        image_url: Optional[str] = None
+        if image is not None and image.filename:
+            image_bytes = await image.read()
+            if image_bytes:
+                image_url = upload_crop_image(
+                    sb=sb,
+                    image_bytes=image_bytes,
+                    filename=image.filename,
+                    content_type=image.content_type,
                 )
 
-            with st.spinner("Analyzing site data and generating agricultural report..."):
-                try:
-                    response = requests.post(
-                        f"{backend_url}/api/diagnose",
-                        data=form_data,
-                        files=files if files else None,
-                        timeout=90,
-                    )
+        diagnostic_report, ai_engine = run_ai_diagnosis(
+            site_name=site_name,
+            region_location=region_location,
+            date_planted=date_planted,
+            soil_type=soil_type,
+            seedling_crop_type=seedling_crop_type,
+            weekly_observation=weekly_observation,
+            image_bytes=image_bytes,
+            image_mime=image.content_type if image else None,
+        )
 
-                    if response.status_code == 200:
-                        result = response.json()
-                        st.success(f"Diagnosis complete — Engine: `{result.get('ai_engine', 'AI')}`")
+        # Match these column names to your actual `farm_reports` table columns in Supabase
+        row_payload = {
+            "site_name": site_name.strip(),
+            "region_location": region_location.strip(),
+            "date_planted": date_planted.strip(),
+            "soil_type": soil_type.strip(),
+            "crop_type": seedling_crop_type.strip(),
+            "observation": weekly_observation.strip(),
+            "farmer_email": farmer_email.strip() or None,
+            "image_url": image_url,
+            "ai_engine": ai_engine,
+            "diagnostic_report": diagnostic_report,
+            "status": "diagnosed",
+        }
 
-                        if result.get("image_url"):
-                            st.image(result["image_url"], caption="Uploaded Crop Image", use_container_width=True)
+        insert_res = sb.table(REPORTS_TABLE).insert(row_payload).execute()
+        saved_row = insert_res.data[0] if insert_res.data else row_payload
 
-                        st.markdown("### Diagnostic Report")
-                        st.markdown(result.get("diagnostic_report", "No report text returned."))
-                    else:
-                        st.error(f"Backend returned HTTP {response.status_code}: {response.text}")
+        return {
+            "status": "ok",
+            "id": saved_row.get("id"),
+            "ai_engine": ai_engine,
+            "image_url": image_url,
+            "diagnostic_report": diagnostic_report,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
-                except requests.exceptions.RequestException as exc:
-                    st.error(f"Could not reach backend at `{backend_url}`: {exc}")
 
-# ============================================================
-# TAB 2: PAST REPORTS VIEWER
-# ============================================================
-with tab2:
-    st.subheader("Saved Farm Reports")
-    site_filter = st.text_input("Filter by Site Name (optional)", placeholder="Leave blank for recent reports")
-
-    if st.button("Load Reports", use_container_width=True):
-        try:
-            params = {"site_name": site_filter.strip()} if site_filter.strip() else {}
-            res = requests.get(f"{backend_url}{reports_path}", params=params, timeout=30)
-
-            if res.status_code == 200:
-                reports = res.json().get("reports", [])
-                if not reports:
-                    st.info("No matching reports found.")
-                for item in reports:
-                    title = (
-                        f"{item.get('site_name', 'Site')} — "
-                        f"{item.get('crop_type', item.get('seedling_crop_type', 'Crop'))} "
-                        f"({item.get('status', 'resolved')})"
-                    )
-                    with st.expander(title):
-                        st.write(f"**Location:** {item.get('region_location', 'N/A')}")
-                        st.write(f"**Soil:** {item.get('soil_type', 'N/A')} | **Planted:** {item.get('date_planted', 'N/A')}")
-                        st.write(f"**Observation:** {item.get('observation', item.get('weekly_observation', 'N/A'))}")
-                        st.write(f"**AI Engine:** {item.get('ai_engine', 'N/A')}")
-                        st.markdown("---")
-                        st.markdown(item.get("diagnostic_report", ""))
-            elif res.status_code == 404:
-                st.warning(f"`GET {reports_path}` returned 404 on the backend. Check the route path in your FastAPI `main.py`.")
-            else:
-                st.error(f"Failed to load reports (HTTP {res.status_code}): {res.text}")
-        except requests.exceptions.RequestException as exc:
-            st.error(f"Error connecting to backend: {exc}")
+@app.get("/api/reports")
+def list_reports(site_name: Optional[str] = None, limit: int = 50):
+    try:
+        sb = get_supabase()
+        query = sb.table(REPORTS_TABLE).select("*")
+        if site_name and site_name.strip():
+            query = query.ilike("site_name", f"%{site_name.strip()}%")
+        res = query.order("created_at", desc=True).limit(limit).execute()
+        return {"reports": res.data or []}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
