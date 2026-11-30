@@ -112,7 +112,7 @@ with tab2:
     if st.button("Load Reports", use_container_width=True):
         try:
             params = {"site_name": site_filter.strip()} if site_filter.strip() else {}
-            res = requests.get(f"{backend_url}/api/reports", params=params, timeout=30)
+            res = requests.get(f"{backend_url}/api/diagnose", params=params, timeout=30)
 
             if res.status_code == 200:
                 reports = res.json().get("reports", [])
@@ -128,7 +128,7 @@ with tab2:
                         st.markdown("---")
                         st.markdown(item.get("diagnostic_report", ""))
             elif res.status_code == 404:
-                st.warning("`GET /api/reports` isn't added to `main.py` yet. Add that endpoint to view history here.")
+                st.warning("`GET /api/diagnose` isn't added to `main.py` yet. Add that endpoint to view history here.")
             else:
                 st.error(f"Failed to load reports (HTTP {res.status_code}): {res.text}")
         except requests.exceptions.RequestException as exc:
