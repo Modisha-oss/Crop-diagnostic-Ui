@@ -2,8 +2,17 @@ import os
 import requests
 import streamlit as st
 
-# Set your deployed FastAPI URL (e.g. from Render) or local URL
-API_BASE_URL = os.environ.get("API_BASE_URL", "http://localhost:8000").rstrip("/")
+
+def get_default_backend_url() -> str:
+    try:
+        if "API_BASE_URL" in st.secrets and st.secrets["API_BASE_URL"]:
+            return str(st.secrets["API_BASE_URL"]).strip().rstrip("/")
+    except Exception:
+        pass
+    return os.environ.get("API_BASE_URL", "http://localhost:8000").strip().rstrip("/")
+
+
+API_BASE_URL = get_default_backend_url()
 
 st.set_page_config(
     page_title="Crop Diagnostics App",
@@ -17,9 +26,25 @@ st.caption("Submit field observations and crop photos for instant AI agricultura
 # Sidebar configuration
 with st.sidebar:
     st.header("Connection Settings")
-    backend_url = st.text_input("FastAPI Backend URL", value=API_BASE_URL).rstrip("/")
+    backend_url = st.text_input("FastAPI Backend URL", value=API_BASE_URL).strip().rstrip("/")
+    reports_path = st.text_input("Reports Endpoint Path", value="/api/reports").strip()
+    if reports_path and not reports_path.startswith("/"):
+        reports_path = f"/{reports_path}"
+
+    if st.button("Check Backend (/docs)", use_container_width=True):
+        try:
+            health_res = requests.get(f"{backend_url}/docs", timeout=20)
+            if health_res.status_code == 200:
+                st.success("Backend is reachable!")
+            else:
+                st.warning(f"Backend responded with HTTP {health_res.status_code}")
+        except requests.exceptions.RequestException as exc:
+            st.error(f"Connection failed: {exc}")
+
     st.markdown("---")
-    st.markdown("**Tip:** On a phone, use **Take Photo** or **Browse Files** to attach a clear image of affected leaves, stems, or soil.")
+    st.markdown(
+        "**Tip:** On a phone, use **Take Photo** or **Browse Files** to attach a clear image of affected leaves, stems, or soil."
+    )
 
 tab1, tab2 = st.tabs(["📝 New Diagnosis", "📊 Past Reports"])
 
@@ -33,7 +58,7 @@ with tab1:
 
         col1, col2 = st.columns(2)
         with col1:
-            seedling_crop_type = st.text_input("Seedling / Crop Type *", placeholder="e.g., Maize, Cabbage, Tomato")
+            seedling_crop_type = st.text_input("Seedling / Crop Type *", placeholder="e.g., Maize, Cabbage, Beetroot")
         with col2:
             soil_type = st.text_input("Soil Type", placeholder="e.g., Loamy, Clay, Sandy")
 
@@ -57,8 +82,15 @@ with tab1:
         submitted = st.form_submit_button("Run Diagnostic", type="primary", use_container_width=True)
 
     if submitted:
-        if not site_name.strip() or not region_location.strip() or not seedling_crop_type.strip() or not weekly_observation.strip():
+        if (
+            not site_name.strip()
+            or not region_location.strip()
+            or not seedling_crop_type.strip()
+            or not weekly_observation.strip()
+        ):
             st.error("Please fill in all required fields marked with `*`.")
+        elif not backend_url:
+            st.error("Please set a valid FastAPI Backend URL in the sidebar or Streamlit Secrets.")
         else:
             form_data = {
                 "site_name": site_name.strip(),
@@ -112,23 +144,27 @@ with tab2:
     if st.button("Load Reports", use_container_width=True):
         try:
             params = {"site_name": site_filter.strip()} if site_filter.strip() else {}
-            res = requests.get(f"{backend_url}/api/diagnose", params=params, timeout=30)
+            res = requests.get(f"{backend_url}{reports_path}", params=params, timeout=30)
 
             if res.status_code == 200:
                 reports = res.json().get("reports", [])
                 if not reports:
                     st.info("No matching reports found.")
                 for item in reports:
-                    title = f"{item.get('site_name', 'Site')} — {item.get('crop_type', 'Crop')} ({item.get('status', 'resolved')})"
+                    title = (
+                        f"{item.get('site_name', 'Site')} — "
+                        f"{item.get('crop_type', item.get('seedling_crop_type', 'Crop'))} "
+                        f"({item.get('status', 'resolved')})"
+                    )
                     with st.expander(title):
                         st.write(f"**Location:** {item.get('region_location', 'N/A')}")
                         st.write(f"**Soil:** {item.get('soil_type', 'N/A')} | **Planted:** {item.get('date_planted', 'N/A')}")
-                        st.write(f"**Observation:** {item.get('observation', 'N/A')}")
+                        st.write(f"**Observation:** {item.get('observation', item.get('weekly_observation', 'N/A'))}")
                         st.write(f"**AI Engine:** {item.get('ai_engine', 'N/A')}")
                         st.markdown("---")
                         st.markdown(item.get("diagnostic_report", ""))
             elif res.status_code == 404:
-                st.warning("`GET /api/diagnose` isn't added to `main.py` yet. Add that endpoint to view history here.")
+                st.warning(f"`GET {reports_path}` returned 404 on the backend. Check the route path in your FastAPI `main.py`.")
             else:
                 st.error(f"Failed to load reports (HTTP {res.status_code}): {res.text}")
         except requests.exceptions.RequestException as exc:
